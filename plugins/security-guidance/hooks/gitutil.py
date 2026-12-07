@@ -192,6 +192,19 @@ def on_windows_drive(path):
         return False
 
 
+_OBJECT_ID_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+
+
+def is_object_id(value):
+    """True for a full object id (SHA-1 or SHA-256) and nothing else."""
+    return isinstance(value, str) and bool(_OBJECT_ID_RE.fullmatch(value))
+
+
+def is_revision(value):
+    """True for what can be a revision name."""
+    return isinstance(value, str) and bool(value) and not value.startswith("-")
+
+
 def _git_rev_parse_head(cwd):
     """Return the current HEAD SHA, or None if not a git repo / no commits."""
     try:
@@ -343,7 +356,8 @@ _path_list_too_long = set()
 # review row is near CC's key cap. kind: 1 git could not write the empty blob
 # to the object store and the retry failed too, 2 any other git error, 3
 # timeout, 4 the retry with a private object directory worked, 5 there was no
-# index copy without nested repositories to add them to. A git that speaks another language reports a failed retry as 2. But for 4 the new
+# index copy without nested repositories to add them to, 6 git did not say where
+# the index is. A git that speaks another language reports a failed retry as 2. But for 4 the new
 # files are not in the diff, so a turn that only added files looks like a turn
 # with no changes. `left_out` says so for the last get_git_diff alone: the code
 # stays set through a fallback diff that worked.
@@ -748,6 +762,22 @@ def _add_new_files(cwd, paths, env, tmp_index):
         _note_add_failure(4, paths)
 
 
+def _has_index_file(cwd):
+    """Whether the checkout `cwd` is in has an index, as far as can be seen
+    without git."""
+    try:
+        top = _folder_with_git_entry(cwd)
+        if not top:
+            return False
+        git_dir = os.path.join(top, ".git")
+        if os.path.isfile(git_dir):  # a linked worktree or a submodule
+            with _open_file(git_dir) as f:
+                git_dir = os.path.join(top, os.fsdecode(f.read(8192)).partition("gitdir:")[2].strip())
+        return os.path.isfile(os.path.join(git_dir, "index"))
+    except (OSError, ValueError):
+        return False
+
+
 @contextlib.contextmanager
 def _temp_index(cwd, untracked_paths=None):
     """Yield an env dict pointing GIT_INDEX_FILE at a throwaway copy of the
@@ -769,6 +799,11 @@ def _temp_index(cwd, untracked_paths=None):
     `<index>.lock` and `<index>.stash.<pid>` next to the index it is given and
     cannot remove them itself when a subprocess timeout kills it."""
     real_index, top = _find_git_index_and_top(cwd)
+    if not real_index and _has_index_file(cwd):
+        real_index, top = _find_git_index_and_top(cwd)  # git failed: once more
+        if not real_index and untracked_paths:
+            debug_log("git did not say where the index is; going on without new files")
+            _note_add_failure(6, untracked_paths)
     if not real_index:
         yield None
         return
@@ -1310,9 +1345,14 @@ _COMMAND_SETTING = re.compile(
 _LFS_VALUE = re.compile(rb"git-lfs (?:clean (?:-- )?%f|filter-process(?: --skip)?)\Z")
 # git-lfs reads `git config --list` by line, so a value can hold a setting.
 _LFS_IN_VALUE = re.compile(rb"[\r\n][^\S\r\n]*lfs\.", re.IGNORECASE)
+# The same for a key: git-lfs takes it to end at the first `=`.
+_LFS_IN_KEY = re.compile(rb"lfs\.[^=]*=")
+# Another file with settings.
+_INCLUDE = re.compile(rb"include(?:if\..*)?\.path\Z", re.DOTALL)
 # A partial clone: git downloads an object it left out when a command needs it ...
+# The name can be missing; git then takes it to be empty.
 _PARTIAL_CLONE = re.compile(
-    rb"(?:extensions\.partialclone|remote\..*\.(?:promisor|partialclonefilter))\Z", re.DOTALL)
+    rb"(?:extensions\.partialclone|remote\.(?:.*\.)?(?:promisor|partialclonefilter))\Z", re.DOTALL)
 # ... by the remote's URL, unless one of these changes how.
 _TRANSPORT_SETTING = re.compile(
     rb"(?:core\.(?:sshcommand|gitproxy|askpass|alternaterefscommand|gvfs|unsetenvvars)|gvfs\..*|gc\.recentobjectshook"
@@ -1404,7 +1444,7 @@ def _names_commands(settings):
         if _COMMAND_SETTING.match(key) and value and not (
                 key.startswith(b"filter.lfs.") and _LFS_VALUE.match(value)):
             return True
-        if _LFS_IN_VALUE.search(value):
+        if _LFS_IN_VALUE.search(value) or _LFS_IN_KEY.match(key):
             return True
     promisors = {value if key.startswith(b"extensions.") else key[len(b"remote."):].rpartition(b".")[0]
                  for key, value in settings if _PARTIAL_CLONE.match(key)}
@@ -1480,19 +1520,66 @@ def _other_repo_with_commands(cwd):
         return out
 
 
+def _only_empty_git_entries(top):
+    """True when there is nothing in the `.git` of `top`, nor in any above it:
+    then git finds no repository from any folder below either."""
+    while top:
+        entry = os.path.join(top, ".git")
+        if os.path.islink(entry) or (os.listdir(entry) if os.path.isdir(entry) else os.path.getsize(entry)):
+            return False
+        parent = os.path.dirname(top)
+        top = _folder_with_git_entry(parent) if parent != top else None
+    return True
+
+
+def _is_plain_path(base, path):
+    """True when `path`, as git would take it in `base`, goes through no link."""
+    real = os.path.realpath(os.path.join(base, path))
+    return os.path.normcase(real) == os.path.normcase(os.path.normpath(os.path.join(base, path)))
+
+
+def _has_linked_settings(top):
+    """True when the way from `top` to its settings goes through a link."""
+    base = os.path.realpath(top)
+    git_dir = os.path.join(base, ".git")
+    if os.path.islink(git_dir):
+        return True
+    if os.path.isfile(git_dir):
+        with _open_file(git_dir) as f:
+            named = os.fsdecode(f.read(8192)).partition("gitdir:")[2].strip("\r\n ")
+        if not named or not _is_plain_path(base, named):
+            return True
+        git_dir = os.path.normpath(os.path.join(base, named))
+    common = git_dir
+    shared = os.path.join(git_dir, "commondir")
+    if os.path.islink(shared):
+        return True
+    if os.path.isfile(shared):
+        with _open_file(shared) as f:
+            named = os.fsdecode(f.read(8192)).strip("\r\n ")
+        if not named or not _is_plain_path(git_dir, named):
+            return True
+        common = os.path.normpath(os.path.join(git_dir, named))
+    return any(os.path.islink(p) for p in (
+        os.path.join(common, "config"), os.path.join(git_dir, "config.worktree"), common))
+
+
 def _is_other_repo_with_commands(top, project):
     if _is_session_checkout(top, project):
         return False
+    # A folder where git stops with an error is left out as well.
     try:
         settings = _own_settings(top)
     except ValueError:
         if not _git_paths(top, "rev-parse", "--absolute-git-dir"):
-            return False  # as below
+            return not _only_empty_git_entries(top)
         raise
-    out = _names_commands(settings) or not _reads_as_text(top)
+    out = (_names_commands(settings) or any(_INCLUDE.match(key) for key, _ in settings)
+           or not _reads_as_text(top) or _has_linked_settings(top))
     named = _git_paths(top, "rev-parse", "--show-toplevel")
     if not named:
-        if not _git_paths(top, "rev-parse", "--absolute-git-dir"):
+        if (not _git_paths(top, "rev-parse", "--absolute-git-dir")
+                and _only_empty_git_entries(top)):
             return False  # git finds no repository and runs nothing
         out = True
     elif not _same_dir(named[0], top):
@@ -1502,7 +1589,8 @@ def _is_other_repo_with_commands(top, project):
         if any(key == b"core.worktree" for key, _ in settings) or not _is_below(top, [named[0]]):
             out = True
         else:
-            return not _reads_as_text(top) or _is_other_repo_with_commands(named[0], project)
+            return (not _reads_as_text(top) or os.path.islink(os.path.join(top, ".git"))
+                    or _is_other_repo_with_commands(named[0], project))
     return out and not _is_session_repo(top, project)
 
 
@@ -1789,7 +1877,7 @@ def turn_commit_shas(repo_root, since, until, head_before=None):
         return None if _git_rev_parse_head(repo_root) or not _git_toplevel(repo_root) else []
     since = int(since)
     entries = []
-    for line in r.stdout.decode("utf-8", errors="replace").splitlines():
+    for line in r.stdout.decode("utf-8", errors="replace").split("\n"):
         # 40 digits only: the reviewed record knows no SHA-256 ids.
         m = re.match(r"([0-9a-f]{40}) HEAD@\{(\d+)\} commit(?! \((?:merge|cherry-pick)\))", line)
         if m and since <= int(m.group(2)) <= until:
@@ -1861,14 +1949,15 @@ def _git_reflog_recent_commits(repo_root, max_age_s=120, max_n=5):
     import time as _time
     now = int(_time.time())
     fresh, stale = [], 0
-    for idx, line in enumerate(stdout.splitlines()):
+    # Object ids only.
+    for idx, line in enumerate(stdout.split("\n")):
         parts = line.split("|", 2)
         if len(parts) != 3:
             continue
         sha, ct, subject = parts
         # `commit: msg`, `commit (amend): msg`, `commit (initial): msg`,
         # `commit (merge): msg` — all create a reviewable commit object.
-        if not subject.startswith("commit"):
+        if not subject.startswith("commit") or not is_object_id(sha):
             continue
         try:
             age = now - int(ct)
@@ -1937,6 +2026,10 @@ def _git_name_only(cwd, base, include_untracked=False):
     # changed path would crash the subprocess reader thread, leave
     # result.stdout=None, and propagate AttributeError out of the helper.
     # Same fix shape as diffstate._list_untracked. See #2056.
+    if not is_revision(base):
+        debug_log("_git_name_only: not a revision")
+        return None
+
     def _run(env):
         # core.quotePath=false comes from GIT_CMD globally (see definition).
         result = subprocess.run(
@@ -2029,6 +2122,35 @@ def _git_status_porcelain(cwd):
 def _is_ancestor(cwd, maybe_ancestor, descendant):
     """True if `maybe_ancestor` is reachable from `descendant` (i.e. HEAD
     moved forward via commit/merge, not sideways via checkout)."""
+    return _ancestry(cwd, maybe_ancestor, descendant) is True
+
+
+def _has_commit(cwd, rev):
+    """Whether git finds the commit, without downloading it. Raises as
+    subprocess.run does."""
+    return subprocess.run(
+        [*GIT_CMD, "rev-list", "--missing=allow-any", "--no-walk", "--max-count=1", f"{rev}^{{commit}}"],
+        cwd=cwd, capture_output=True, timeout=5, env=no_download_env(),
+    ).returncode == 0
+
+
+def _head_is_unborn(cwd):
+    """True when git says that HEAD names no commit yet, as in a new repository
+    or on an orphan branch. False also when git fails."""
+    try:
+        return subprocess.run(
+            [*GIT_CMD, "rev-parse", "--verify", "-q", "HEAD"],
+            cwd=cwd, capture_output=True, timeout=5,
+        ).returncode == 1
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        return False
+
+
+def _ancestry(cwd, maybe_ancestor, descendant):
+    """As _is_ancestor, but None when git failed and the answer is not known. A
+    commit that this repository does not have is no ancestor."""
+    if not (is_revision(maybe_ancestor) and is_revision(descendant)):
+        return False
     try:
         # See #2099: only returncode matters, but text=True spawns reader
         # threads that decode stderr — git error messages can carry non-ASCII
@@ -2037,9 +2159,12 @@ def _is_ancestor(cwd, maybe_ancestor, descendant):
             [*GIT_CMD, "merge-base", "--is-ancestor", maybe_ancestor, descendant],
             cwd=cwd, capture_output=True, timeout=5,
         )
-        return result.returncode == 0
+        if result.returncode in (0, 1):
+            return result.returncode == 0
+        # git answers about the one and not about the other: it has no such commit.
+        return False if _has_commit(cwd, descendant) and not _has_commit(cwd, maybe_ancestor) else None
     except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
-        return False
+        return None
 
 
 _DEFAULT_FILE_DIFF_BYTES = 4 * 1024 * 1024
@@ -2401,6 +2526,19 @@ def _run_diff_bounded(cmd, timeout, keeper=None, **kwargs):
             err.close()
 
 
+def unreadable_files(cwd, paths):
+    """Those of `paths` that are files this process cannot open for reading."""
+    closed = set()
+    for path in paths or ():
+        full = os.path.join(cwd, path)
+        if os.path.isfile(full) and not os.path.islink(full):
+            try:
+                open(full, "rb").close()
+            except OSError:
+                closed.add(path)
+    return closed
+
+
 def get_git_diff(cwd, baseline_sha, full_context=False, paths=None, untracked_paths=None):
     """
     Get the git diff between the baseline SHA and the current working tree,
@@ -2423,6 +2561,10 @@ def get_git_diff(cwd, baseline_sha, full_context=False, paths=None, untracked_pa
     """
     _path_list_too_long.clear()
     _add_failed["left_out"] = False
+    _diff_read.update(bytes=0, cut_files=0, cut_bytes=0)
+    if not is_revision(baseline_sha):
+        debug_log("get_git_diff: not a revision")
+        return None
     pathspec = _diff_pathspec(cwd, paths)
     if paths and not pathspec:
         # Caller restricted to specific paths but none are inside this repo
@@ -2433,7 +2575,6 @@ def get_git_diff(cwd, baseline_sha, full_context=False, paths=None, untracked_pa
 
     # core.quotePath=false comes from GIT_CMD globally (see definition).
     args = ["diff", IGNORE_SUBMODULES, "--no-color", "--no-ext-diff", "--no-textconv", baseline_sha] + (["--unified=99999"] if full_context else [])
-    _diff_read.update(bytes=0, cut_files=0, cut_bytes=0)
 
     def _run(env):
         if pathspec:
@@ -2973,26 +3114,67 @@ _SECRET_ORIGIN_COMMITS = 50
 def came_from_secret(repo_root, rev, paths, timeout):
     """Those of `paths` at `rev` that one of the last commits renamed from a
     secret's name, whatever they were called in between. None on error."""
-    try:
-        result = subprocess.run(
-            [*GIT_CMD, "-c", "log.diffMerges=separate", "log", "-m",
-             "-n", str(_SECRET_ORIGIN_COMMITS), "--format=", "--name-status", "-z",
-             "--no-ext-diff", rev, "--"],
-            cwd=repo_root, capture_output=True, timeout=timeout,
-            # A partial clone would download old files to compare them.
-            env={**os.environ, "GIT_NO_LAZY_FETCH": "1"})
-    except (subprocess.TimeoutExpired, OSError) as e:
-        debug_log(f"came_from_secret: {e}")
-        return None
-    if result.returncode != 0:
-        return None
+    deadline = time.monotonic() + timeout
+
+    def log(*renames):
+        try:
+            result = subprocess.run(
+                [*GIT_CMD, "-c", "log.diffMerges=separate", "log", "-m",
+                 "-n", str(_SECRET_ORIGIN_COMMITS), "--format=", "--name-status", "-z",
+                 "--no-ext-diff", *renames, rev, "--"],
+                cwd=repo_root, capture_output=True,
+                timeout=max(deadline - time.monotonic(), 0.1),
+                # A partial clone would download old files to compare them.
+                env=no_download_env())
+        except (subprocess.TimeoutExpired, OSError) as e:
+            debug_log(f"came_from_secret: {e}")
+            return None
+        return result.stdout if result.returncode == 0 else None
+
+    stdout = log()
+    # In a partial clone the old files may not be here to compare. A rename
+    # that changed nothing is found by the object ids alone.
+    exact_only = stdout is None
+    if exact_only:
+        stdout = log("-M100%")
+        if stdout is None:
+            return None
     # Newest commit first: every name each path has had so far.
     had = {path: {path} for path in paths}
-    for old, new in _name_status_pairs(result.stdout):
+    for old, new in _name_status_pairs(stdout):
         for names in had.values():
             if old and new in names:
                 names.add(old)
-    return {path for path, names in had.items() if any(map(_is_secret_text, names))}
+    secret = {path for path, names in had.items() if any(map(_is_secret_text, names))}
+    if exact_only:
+        # A rename that also changed the file is listed as one file gone and
+        # one added. Where a secret went in these commits, a path that was
+        # added may be it.
+        gone, added = _gone_and_added(stdout)
+        if any(map(_is_secret_text, gone)) and any(
+                names & added for path, names in had.items() if path not in secret):
+            debug_log("came_from_secret: cannot tell without the old files")
+            return None
+    return secret
+
+
+def _gone_and_added(stdout):
+    """(names deleted, changed or renamed away, names added) in `git log
+    --name-status -z` output. A changed file can be what an added one was
+    copied from."""
+    gone, added = set(), set()
+    fields = iter(stdout.decode("utf-8", errors="replace").split("\0"))
+    for status in fields:
+        if status[:1] in ("R", "C"):
+            gone.add(next(fields, ""))
+            next(fields, "")
+        elif status:
+            name = next(fields, "")
+            if status in ("D", "M"):
+                gone.add(name)
+            elif status == "A":
+                added.add(name)
+    return gone, added
 
 
 def git_diff_unpaired(repo_root, revs, paths, timeout):
